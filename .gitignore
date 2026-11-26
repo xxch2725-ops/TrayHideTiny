@@ -1,0 +1,12 @@
+/build/
+/dist/
+/package/
+*.obj
+*.pdb
+*.ilk
+*.exe
+*.bmp
+*.zip
+.vs/
+Thumbs.db
+Desktop.ini
