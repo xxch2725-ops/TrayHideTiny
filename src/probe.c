@@ -27,6 +27,10 @@ static void capture(HWND t, const wchar_t* path) {
     SelectObject(mem,prev); DeleteObject(bitmap); DeleteDC(mem); ReleaseDC(NULL,screen);
 }
 int wmain(int argc,wchar_t** argv) {
+    HWND settings=FindWindowW(L"TrayHideTiny.Settings.v2",NULL);
+    wchar_t title[128]={0}; DWORD controllerPid=0;
+    if(settings) { GetWindowTextW(settings,title,128); GetWindowThreadProcessId(settings,&controllerPid); }
+    wprintf(L"Controller=%p visible=%d pid=%lu title=%ls\n",settings,settings?IsWindowVisible(settings):0,controllerPid,title);
     HWND t=FindWindowW(L"Shell_TrayWnd",NULL);
     child(t,0); EnumChildWindows(t,child,0);
     HWND bridgeNow=FindWindowExW(t,NULL,L"Windows.UI.Composition.DesktopWindowContentBridge",NULL);

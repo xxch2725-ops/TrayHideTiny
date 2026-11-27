@@ -22,11 +22,16 @@ static BOOL autoActive, temporaryShown;
 static DWORD lastTrayClick, lastLayoutCheck;
 static BOOL mouseRegistered;
 static int startupRetries;
+static BOOL rightPending;
+static DWORD lastRightClick;
+static POINT rightPoint;
+static HWND rightTaskbar;
 typedef struct { HWND taskbar, window; RECT rect; BOOL seen; } HOTSPOT;
 static HOTSPOT hotspots[8];
 static void refresh(void);
 static void stopAuto(void);
 static BOOL startAuto(void);
+static void openSettings(void);
 #define TRAY_COMMAND (WM_APP + 10)
 #ifdef TRAYHIDE_UI_TEST
 #define HOTSPOT_STYLE (WS_EX_APPWINDOW | WS_EX_LAYERED | WS_EX_TOPMOST)
@@ -198,7 +203,7 @@ static BOOL CALLBACK updateHotspot(HWND taskbar, LPARAM unused)
         if (slot->window) SetLayeredWindowAttributes(slot->window, 0, 1, LWA_ALPHA);
     }
     /* Retry clipping after Explorer restarts or changes its layout. */
-    if (!temporaryShown && (moved || regionState(taskbar, bridge) == 0)) {
+    if (autoActive && !temporaryShown && (moved || regionState(taskbar, bridge) == 0)) {
         showMode = FALSE;
         if (!change(taskbar, bridge)) {
             if (slot->window) ShowWindow(slot->window, SW_HIDE);
@@ -206,7 +211,7 @@ static BOOL CALLBACK updateHotspot(HWND taskbar, LPARAM unused)
         }
     }
     if (slot->window) {
-        hideReceiver = temporaryShown || regionState(taskbar, bridge) != 1;
+        hideReceiver = !autoActive || temporaryShown || regionState(taskbar, bridge) != 1;
 #ifdef TRAYHIDE_UI_TEST
         /* Keep an automation target over this rectangle while testing raw clicks. */
         hideReceiver = FALSE;
@@ -232,6 +237,14 @@ static void syncHotspots(void)
     }
 }
 
+static void openSettings(void)
+{
+    rightPending = FALSE;
+    refresh();
+    ShowWindow(mainWindow, SW_RESTORE);
+    SetForegroundWindow(mainWindow);
+}
+
 static LRESULT CALLBACK hotspotProc(HWND window, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
@@ -242,37 +255,76 @@ static LRESULT CALLBACK hotspotProc(HWND window, UINT msg, WPARAM wp, LPARAM lp)
         }
         return 0;
     }
-    if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP) return 0;
+    if (msg == WM_RBUTTONDBLCLK && autoActive && !temporaryShown) {
+        openSettings(); return 0;
+    }
+    if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP ||
+        msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP) return 0;
     return DefWindowProcW(window, msg, wp, lp);
 }
 
+/* Keep mouse input registered while paused, allowing settings to be reopened. */
 static void stopAuto(void)
 {
-    if (mouseRegistered) {
-        RAWINPUTDEVICE device;
-        device.usUsagePage = 1; device.usUsage = 2;
-        device.dwFlags = RIDEV_REMOVE; device.hwndTarget = NULL;
-        RegisterRawInputDevices(&device, 1, sizeof(device));
-        mouseRegistered = FALSE;
-    }
-    autoActive = temporaryShown = FALSE;
-    KillTimer(mainWindow, 1); clearHotspots();
+    autoActive = temporaryShown = rightPending = FALSE;
+    startupRetries = 0;
+    SetTimer(mainWindow, 1, 250, NULL);
+    syncHotspots();
 }
 
 static BOOL startAuto(void)
 {
-    RAWINPUTDEVICE device;
-    if (!setTray(FALSE)) return FALSE;
-    if (!SetTimer(mainWindow, 1, 250, NULL)) { setTray(TRUE); return FALSE; }
-    device.usUsagePage = 1; device.usUsage = 2;
-    device.dwFlags = RIDEV_INPUTSINK; device.hwndTarget = mainWindow;
-    if (!RegisterRawInputDevices(&device, 1, sizeof(device))) {
-        KillTimer(mainWindow, 1); setTray(TRUE); return FALSE;
+    if (!mouseRegistered || !setTray(FALSE)) {
+        autoActive = temporaryShown = FALSE;
+        setTray(TRUE); syncHotspots(); return FALSE;
     }
-    mouseRegistered = TRUE;
-    autoActive = TRUE; temporaryShown = FALSE; startupRetries = 0;
+    autoActive = TRUE; temporaryShown = rightPending = FALSE; startupRetries = 0;
+    SetTimer(mainWindow, 1, 250, NULL);
     syncHotspots(); lastLayoutCheck = GetTickCount();
     return TRUE;
+}
+
+static HWND clickedTaskbar(POINT point)
+{
+    int i;
+    HWND root = GetAncestor(WindowFromPoint(point), GA_ROOT);
+    for (i = 0; i < 8; ++i) {
+        HWND bar = hotspots[i].taskbar;
+        if (bar && IsWindowVisible(bar) && PtInRect(&hotspots[i].rect, point) &&
+            !coveredByFullscreen(bar) && (root == bar || root == hotspots[i].window)) return bar;
+    }
+    return NULL;
+}
+
+static void mouseInput(LPARAM lp)
+{
+    RAWINPUT input;
+    UINT size = sizeof(input);
+    USHORT buttons;
+    POINT point;
+    HWND bar;
+    DWORD now;
+    if (GetRawInputData((HRAWINPUT)lp, RID_INPUT, &input, &size,
+        sizeof(RAWINPUTHEADER)) == (UINT)-1 || input.header.dwType != RIM_TYPEMOUSE) return;
+    buttons = input.data.mouse.usButtonFlags;
+    if (!(buttons & (RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_RIGHT_BUTTON_DOWN |
+        RI_MOUSE_MIDDLE_BUTTON_DOWN | RI_MOUSE_BUTTON_4_DOWN | RI_MOUSE_BUTTON_5_DOWN))) return;
+    if (!GetCursorPos(&point)) return;
+    bar = clickedTaskbar(point);
+    if (!bar) { rightPending = FALSE; return; }
+    now = GetTickCount();
+    if (autoActive && temporaryShown) lastTrayClick = now;
+    /* Hidden receivers handle WM_RBUTTONDBLCLK; visible trays use Raw Input. */
+    if ((buttons & RI_MOUSE_RIGHT_BUTTON_DOWN) && (!autoActive || temporaryShown)) {
+        int dx = point.x - rightPoint.x, dy = point.y - rightPoint.y;
+        int cx = GetSystemMetrics(SM_CXDOUBLECLK), cy = GetSystemMetrics(SM_CYDOUBLECLK);
+        if (rightPending && bar == rightTaskbar && (DWORD)(now-lastRightClick) <= GetDoubleClickTime() &&
+            dx >= -cx/2 && dx <= cx/2 && dy >= -cy/2 && dy <= cy/2) {
+            openSettings();
+        } else {
+            rightPending = TRUE; lastRightClick = now; rightPoint = point; rightTaskbar = bar;
+        }
+    } else rightPending = FALSE;
 }
 
 static BOOL startupEnabled(void)
@@ -326,7 +378,7 @@ static LRESULT CALLBACK windowProc(HWND window, UINT msg, WPARAM wp, LPARAM lp)
         control(window, L"BUTTON", L"恢复显示", WS_TABSTOP, 231, 58, 195, 38, 102);
         startupCheck = control(window, L"BUTTON", L"开机自启动并隐藏托盘", BS_AUTOCHECKBOX | WS_TABSTOP,
             22, 114, 404, 28, 103);
-        control(window, L"STATIC", L"双击隐藏区域显示；10 秒未点击右下角区域后隐藏。\n其他区域点击、移动鼠标和按键不会延长显示。", 0,
+        control(window, L"STATIC", L"左键双击显示托盘；右键双击右下角打开设置。\n10 秒未点击托盘区域后隐藏；其他操作不延时。", 0,
             22, 154, 404, 46, 0);
         control(window, L"BUTTON", L"恢复并退出程序", WS_TABSTOP, 22, 214, 404, 32, 104);
         refresh(); return 0;
@@ -350,35 +402,20 @@ static LRESULT CALLBACK windowProc(HWND window, UINT msg, WPARAM wp, LPARAM lp)
         }
         return 0;
     case WM_INPUT:
-        if (autoActive && temporaryShown) {
-            RAWINPUT input;
-            UINT size = sizeof(input);
-            if (GetRawInputData((HRAWINPUT)lp, RID_INPUT, &input, &size,
-                sizeof(RAWINPUTHEADER)) != (UINT)-1 && input.header.dwType == RIM_TYPEMOUSE &&
-                (input.data.mouse.usButtonFlags & (RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_RIGHT_BUTTON_DOWN |
-                    RI_MOUSE_MIDDLE_BUTTON_DOWN | RI_MOUSE_BUTTON_4_DOWN | RI_MOUSE_BUTTON_5_DOWN))) {
-                POINT point;
-                int i;
-                if (GetCursorPos(&point)) {
-                    for (i = 0; i < 8; ++i) {
-                        if (hotspots[i].taskbar && IsWindowVisible(hotspots[i].taskbar) &&
-                            PtInRect(&hotspots[i].rect, point) && !coveredByFullscreen(hotspots[i].taskbar)) {
-                            lastTrayClick = GetTickCount(); break;
-                        }
-                    }
-                }
-            }
-        }
-        /* DefWindowProc performs the required foreground raw-input cleanup. */
+        mouseInput(lp);
+        /* DefWindowProc performs required foreground raw-input cleanup. */
         return DefWindowProcW(window, msg, wp, lp);
     case WM_TIMER:
         if (wp == 1) {
             DWORD now = GetTickCount();
             if (startupRetries) {
                 if (startAuto()) refresh();
-                else if (--startupRetries == 0) {
-                    KillTimer(window, 1); ShowWindow(window, SW_SHOWNORMAL);
-                    SetWindowTextW(statusLabel, L"启动隐藏失败，请手动点击隐藏重试");
+                else {
+                    if (startupRetries > 0 && --startupRetries == 0) {
+                        startupRetries = -1; SetTimer(window, 1, 5000, NULL);
+                    }
+                    syncHotspots();
+                    SetWindowTextW(statusLabel, L"等待任务栏就绪：后台重试中");
                 }
                 return 0;
             }
@@ -387,7 +424,7 @@ static LRESULT CALLBACK windowProc(HWND window, UINT msg, WPARAM wp, LPARAM lp)
                     temporaryShown = FALSE; syncHotspots(); refresh();
                 }
             }
-            if (autoActive && (DWORD)(now-lastLayoutCheck) >= 1000) {
+            if ((DWORD)(now-lastLayoutCheck) >= 1000) {
                 syncHotspots(); lastLayoutCheck = now;
             }
         }
@@ -395,6 +432,7 @@ static LRESULT CALLBACK windowProc(HWND window, UINT msg, WPARAM wp, LPARAM lp)
     case TRAY_COMMAND:
         {
             BOOL ok;
+            if (wp == 2) { openSettings(); return TRUE; }
             if (wp == 1) { stopAuto(); ok = setTray(TRUE); }
             else ok = startAuto();
             refresh();
@@ -405,10 +443,17 @@ static LRESULT CALLBACK windowProc(HWND window, UINT msg, WPARAM wp, LPARAM lp)
         if (LOWORD(wp) != WA_INACTIVE && statusLabel) refresh();
         return 0;
     case WM_CLOSE:
-        if (autoActive) ShowWindow(window, SW_HIDE);
-        else DestroyWindow(window);
+        ShowWindow(window, SW_HIDE);
         return 0;
-    case WM_DESTROY: stopAuto(); PostQuitMessage(0); return 0;
+    case WM_DESTROY:
+        {
+            RAWINPUTDEVICE device;
+            device.usUsagePage = 1; device.usUsage = 2;
+            device.dwFlags = RIDEV_REMOVE; device.hwndTarget = NULL;
+            if (mouseRegistered) RegisterRawInputDevices(&device, 1, sizeof(device));
+            mouseRegistered = FALSE;
+            KillTimer(window, 1); clearHotspots(); PostQuitMessage(0); return 0;
+        }
     }
     return DefWindowProcW(window, msg, wp, lp);
 }
@@ -421,7 +466,8 @@ void entry(void)
     RECT rect;
     WCHAR* args = GetCommandLineW();
     DWORD length;
-    BOOL startup;
+    BOOL settings;
+    RAWINPUTDEVICE device;
     SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     length = GetModuleFileNameW(NULL, executable, MAX_PATH);
     if (!length || length >= MAX_PATH) executable[0] = 0;
@@ -435,13 +481,13 @@ void entry(void)
         BOOL ok = window ? (BOOL)SendMessageW(window, TRAY_COMMAND, 1, 0) : setTray(TRUE);
         ExitProcess(ok ? 0 : 1);
     }
-    if (!lstrcmpiW(args, L"/hide") && window)
-        ExitProcess(SendMessageW(window, TRAY_COMMAND, 0, 0) ? 0 : 1);
-    startup = !lstrcmpiW(args, L"/startup") || !lstrcmpiW(args, L"/hide");
-    if (startup && window) {
-        ExitProcess(SendMessageW(window, TRAY_COMMAND, 0, 0) ? 0 : 1);
+    settings = !lstrcmpiW(args, L"/settings");
+    if (window) {
+        if (settings) SendMessageW(window, TRAY_COMMAND, 2, 0);
+        else if (!lstrcmpiW(args, L"/hide") || !lstrcmpiW(args, L"/startup"))
+            ExitProcess(SendMessageW(window, TRAY_COMMAND, 0, 0) ? 0 : 1);
+        ExitProcess(0);
     }
-    if (window) { ShowWindow(window, SW_RESTORE); SetForegroundWindow(window); ExitProcess(0); }
     dpi = (int)GetDpiForSystem();
     font = CreateFontW(-MulDiv(10, dpi, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
@@ -456,14 +502,18 @@ void entry(void)
     if (!RegisterClassW(&hotspotWc)) ExitProcess(2);
     rect.left = rect.top = 0; rect.right = px(448); rect.bottom = px(266);
     AdjustWindowRectEx(&rect, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE, 0);
-    window = CreateWindowExW(0, windowClass, L"托盘隐藏 · 轻量版 1.3",
+    window = CreateWindowExW(0, windowClass, L"托盘隐藏 · 轻量版 1.4",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
         CW_USEDEFAULT, CW_USEDEFAULT, rect.right - rect.left, rect.bottom - rect.top,
         NULL, NULL, wc.hInstance, NULL);
     if (!window) ExitProcess(2);
-    if (startup) {
-        if (!startAuto()) { startupRetries = 30; SetTimer(window, 1, 1000, NULL); }
-    } else ShowWindow(window, SW_SHOWNORMAL);
+    device.usUsagePage = 1; device.usUsage = 2;
+    device.dwFlags = RIDEV_INPUTSINK; device.hwndTarget = window;
+    mouseRegistered = RegisterRawInputDevices(&device, 1, sizeof(device));
+    if (!SetTimer(window, 1, 250, NULL)) { DestroyWindow(window); ExitProcess(2); }
+    if (!startAuto()) { startupRetries = 30; SetTimer(window, 1, 1000, NULL); }
+    refresh();
+    if (settings) openSettings();
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
         if (!IsDialogMessageW(window, &msg)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
     }
